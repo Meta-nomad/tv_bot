@@ -21,19 +21,30 @@ class CryptoCompareService:
     def _headers(self) -> dict[str, str]:
         headers = {"Accept": "application/json"}
         if self._api_key:
-            headers["authorization"] = f"Apikey {self._api_key}"
+            headers["Authorization"] = f"Apikey {self._api_key}"
         return headers
 
-    async def _get_json(self, path: str, params: dict) -> dict:
+    async def _get_json(self, path: str, params: dict) -> dict | None:
         url = f"{CRYPTOCOMPARE_BASE}/{path}"
-        async with self._session.get(url, params=params, headers=self._headers()) as resp:
-            if resp.status == 429:
-                await asyncio.sleep(1.5)
-                async with self._session.get(url, params=params, headers=self._headers()) as retry:
-                    retry.raise_for_status()
-                    return await retry.json()
-            resp.raise_for_status()
-            return await resp.json()
+        for attempt in range(2):
+            try:
+                async with self._session.get(
+                    url, params=params, headers=self._headers(), timeout=aiohttp.ClientTimeout(total=25)
+                ) as resp:
+                    if resp.status == 429:
+                        await asyncio.sleep(1.5 * (attempt + 1))
+                        continue
+                    if resp.status != 200:
+                        logger.debug("CryptoCompare %s status=%s params=%s", path, resp.status, params)
+                        return None
+                    return await resp.json()
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                logger.debug("CryptoCompare request failed: %s", exc)
+                if attempt == 0:
+                    await asyncio.sleep(0.5)
+                    continue
+                return None
+        return None
 
     async def find_earliest_daily_date(
         self,
@@ -43,14 +54,14 @@ class CryptoCompareService:
     ) -> date | None:
         cache_key = f"cc_daily_{fsym}_{tsym}_{exchange or 'agg'}"
         cached = self._cache.get(cache_key)
-        if cached:
+        if cached is not None:
             return date.fromisoformat(cached) if cached else None
 
         to_ts = int(datetime.now(timezone.utc).timestamp())
         earliest_ts: int | None = None
         empty_streak = 0
 
-        for _ in range(30):
+        for _ in range(12):
             params: dict = {
                 "fsym": fsym.upper(),
                 "tsym": tsym.upper(),
@@ -61,7 +72,7 @@ class CryptoCompareService:
                 params["e"] = exchange
 
             data = await self._get_json("v2/histoday", params)
-            if data.get("Response") == "Error":
+            if not data or data.get("Response") == "Error":
                 break
 
             buckets = (data.get("Data") or {}).get("Data") or []
@@ -82,10 +93,11 @@ class CryptoCompareService:
                 break
 
             to_ts = batch_earliest - 86400
-            await asyncio.sleep(0.15)
+            await asyncio.sleep(0.05)
 
         result = datetime.fromtimestamp(earliest_ts, tz=timezone.utc).date() if earliest_ts else None
-        self._cache.set(cache_key, result.isoformat() if result else None)
+        if result:
+            self._cache.set(cache_key, result.isoformat())
         return result
 
     async def count_hourly_gaps(
@@ -93,7 +105,7 @@ class CryptoCompareService:
         fsym: str,
         tsym: str,
         exchange: str | None = None,
-        sample_days: int = 90,
+        sample_days: int = 30,
     ) -> float:
         """Return gap score: lower is better (fewer/larger missing hourly candles)."""
         cache_key = f"cc_gaps_{fsym}_{tsym}_{exchange or 'agg'}_{sample_days}"
@@ -103,7 +115,7 @@ class CryptoCompareService:
 
         to_ts = int(datetime.now(timezone.utc).timestamp())
         candles: list[dict] = []
-        needed = sample_days * 24
+        needed = min(sample_days * 24, 720)
         fetched = 0
 
         while fetched < needed:
@@ -118,7 +130,7 @@ class CryptoCompareService:
                 params["e"] = exchange
 
             data = await self._get_json("v2/histohour", params)
-            if data.get("Response") == "Error":
+            if not data or data.get("Response") == "Error":
                 break
 
             buckets = (data.get("Data") or {}).get("Data") or []
@@ -131,7 +143,6 @@ class CryptoCompareService:
             if len(valid) < limit:
                 break
             to_ts = valid[0]["time"] - 3600
-            await asyncio.sleep(0.1)
 
         if len(candles) < 2:
             score = 9999.0
@@ -150,22 +161,3 @@ class CryptoCompareService:
         score = gap_count * 10 + gap_hours
         self._cache.set(cache_key, score)
         return score
-
-    async def get_exchanges_for_pair(self, fsym: str, tsym: str) -> list[str]:
-        cache_key = f"cc_exchanges_{fsym}_{tsym}"
-        cached = self._cache.get(cache_key)
-        if cached:
-            return cached
-
-        data = await self._get_json("v2/pair/mapping/fsym", {"fsym": fsym.upper(), "limit": 100})
-        exchanges: set[str] = set()
-        if data.get("Response") != "Error":
-            for item in data.get("Data") or []:
-                if item.get("tsym", "").upper() == tsym.upper():
-                    ex = item.get("exchange")
-                    if ex:
-                        exchanges.add(ex)
-
-        result = sorted(exchanges)
-        self._cache.set(cache_key, result)
-        return result

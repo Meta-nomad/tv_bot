@@ -33,3 +33,12 @@ class CacheService:
         path = self._path(key)
         payload = {"ts": time.time(), "data": data}
         path.write_text(json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
+
+    def clear_all(self) -> None:
+        if not self._dir.exists():
+            return
+        for path in self._dir.glob("*.json"):
+            try:
+                path.unlink()
+            except OSError:
+                pass

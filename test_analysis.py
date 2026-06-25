@@ -15,8 +15,12 @@ from utils.formatters import format_analysis_response
 
 
 async def run(ticker: str) -> None:
-    timeout = aiohttp.ClientTimeout(total=120)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
+    timeout = aiohttp.ClientTimeout(total=30, connect=10)
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; CryptoTVBot/1.0)",
+        "Accept": "application/json",
+    }
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
         cache = CacheService()
         finder = HistoryFinderService(
             CoinGeckoService(session, cache),

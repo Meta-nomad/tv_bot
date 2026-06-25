@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import sys
 
 from aiogram import Bot, Dispatcher, F
@@ -29,9 +30,16 @@ async def main() -> None:
     bot = Bot(token=settings.bot_token)
     dp = Dispatcher()
 
-    timeout = aiohttp.ClientTimeout(total=60)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
+    timeout = aiohttp.ClientTimeout(total=30, connect=10)
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; CryptoTVBot/1.0; +https://github.com/)",
+        "Accept": "application/json",
+    }
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
         cache = CacheService()
+        if os.getenv("CLEAR_CACHE_ON_START", "").lower() in ("1", "true", "yes"):
+            cache.clear_all()
+            logger.info("Cache cleared on startup")
         coingecko = CoinGeckoService(session, cache)
         cryptocompare = CryptoCompareService(session, cache)
         exchange_api = ExchangeAPIService(session, cache)
@@ -54,7 +62,7 @@ async def main() -> None:
             wait_msg = await message.answer(f"Ищу историю для {text.upper()}…")
 
             try:
-                outcome = await asyncio.wait_for(finder.analyze_ticker(text), timeout=120)
+                outcome = await asyncio.wait_for(finder.analyze_ticker(text), timeout=180)
             except asyncio.TimeoutError:
                 await wait_msg.edit_text(
                     "Недостаточно данных для определения самой длинной истории."

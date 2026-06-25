@@ -40,15 +40,29 @@ class CoinGeckoService:
             headers["x-cg-demo-api-key"] = self._api_key
         return headers
 
-    async def _get_json(self, url: str, params: dict | None = None) -> dict | list:
-        async with self._session.get(url, params=params, headers=self._headers()) as resp:
-            if resp.status == 429:
-                await asyncio.sleep(2)
-                async with self._session.get(url, params=params, headers=self._headers()) as retry:
-                    retry.raise_for_status()
-                    return await retry.json()
-            resp.raise_for_status()
-            return await resp.json()
+    async def _get_json(self, url: str, params: dict | None = None) -> dict | list | None:
+        for attempt in range(2):
+            try:
+                async with self._session.get(
+                    url,
+                    params=params,
+                    headers=self._headers(),
+                    timeout=aiohttp.ClientTimeout(total=25),
+                ) as resp:
+                    if resp.status == 429:
+                        await asyncio.sleep(2 * (attempt + 1))
+                        continue
+                    if resp.status != 200:
+                        logger.warning("CoinGecko %s status=%s", url, resp.status)
+                        return None
+                    return await resp.json()
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                logger.warning("CoinGecko request failed %s: %s", url, exc)
+                if attempt == 0:
+                    await asyncio.sleep(1)
+                    continue
+                return None
+        return None
 
     async def resolve_coin(self, ticker: str) -> CoinInfo | None:
         ticker = ticker.strip().upper()
@@ -58,6 +72,9 @@ class CoinGeckoService:
             return CoinInfo(**cached)
 
         search = await self._get_json(f"{COINGECKO_BASE}/search", {"query": ticker})
+        if not search:
+            return None
+
         coins = search.get("coins", [])
         if not coins:
             return None
@@ -66,20 +83,31 @@ class CoinGeckoService:
         chosen = exact[0] if exact else coins[0]
         coin_id = chosen["id"]
 
-        detail = await self._get_json(f"{COINGECKO_BASE}/coins/{coin_id}", {
-            "localization": "false",
-            "tickers": "false",
-            "market_data": "false",
-            "community_data": "false",
-            "developer_data": "false",
-        })
-
-        info = CoinInfo(
-            coin_id=coin_id,
-            symbol=detail.get("symbol", ticker).upper(),
-            name=detail.get("name", ticker),
-            genesis_date=detail.get("genesis_date"),
+        detail = await self._get_json(
+            f"{COINGECKO_BASE}/coins/{coin_id}",
+            {
+                "localization": "false",
+                "tickers": "false",
+                "market_data": "false",
+                "community_data": "false",
+                "developer_data": "false",
+            },
         )
+        if not detail:
+            info = CoinInfo(
+                coin_id=coin_id,
+                symbol=chosen.get("symbol", ticker).upper(),
+                name=chosen.get("name", ticker),
+                genesis_date=None,
+            )
+        else:
+            info = CoinInfo(
+                coin_id=coin_id,
+                symbol=detail.get("symbol", ticker).upper(),
+                name=detail.get("name", ticker),
+                genesis_date=detail.get("genesis_date"),
+            )
+
         self._cache.set(cache_key, info.__dict__)
         return info
 
@@ -90,12 +118,13 @@ class CoinGeckoService:
             return [ExchangePair(**item) for item in cached]
 
         pairs: list[ExchangePair] = []
-        page = 1
-        while page <= 5:
+        for page in range(1, 4):
             data = await self._get_json(
                 f"{COINGECKO_BASE}/coins/{coin_id}/tickers",
                 {"page": page, "order": "volume_desc"},
             )
+            if not data:
+                break
             tickers = data.get("tickers", [])
             if not tickers:
                 break
@@ -116,12 +145,12 @@ class CoinGeckoService:
                 )
             if len(tickers) < 100:
                 break
-            page += 1
-            await asyncio.sleep(0.3)
+            await asyncio.sleep(0.2)
 
         unique: dict[tuple[str, str, str], ExchangePair] = {}
         for p in pairs:
             unique[(p.exchange.lower(), p.base, p.target)] = p
         result = list(unique.values())
-        self._cache.set(cache_key, [p.__dict__ for p in result])
+        if result:
+            self._cache.set(cache_key, [p.__dict__ for p in result])
         return result

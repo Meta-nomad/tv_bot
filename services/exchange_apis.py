@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from datetime import date, datetime, timezone
 
@@ -66,7 +67,7 @@ class ExchangeAPIService:
         key = normalize_exchange_key(exchange)
         cache_key = f"ex_earliest_{key}_{base}_{quote}"
         cached = self._cache.get(cache_key)
-        if cached:
+        if cached is not None:
             return date.fromisoformat(cached) if cached else None
 
         fetchers = {
@@ -93,16 +94,16 @@ class ExchangeAPIService:
 
         fetcher = fetchers.get(key)
         if not fetcher:
-            self._cache.set(cache_key, None)
             return None
 
         try:
-            result = await fetcher(base.upper(), quote.upper())
+            result = await asyncio.wait_for(fetcher(base.upper(), quote.upper()), timeout=20)
         except Exception as exc:
             logger.debug("Exchange API %s failed for %s/%s: %s", exchange, base, quote, exc)
             result = None
 
-        self._cache.set(cache_key, result.isoformat() if result else None)
+        if result:
+            self._cache.set(cache_key, result.isoformat())
         return result
 
     async def _kraken(self, base: str, quote: str) -> date | None:
@@ -170,20 +171,26 @@ class ExchangeAPIService:
         end = int(datetime.now(timezone.utc).timestamp())
         earliest: int | None = None
 
-        for _ in range(50):
-            start = end - 86400 * 1000
+        for _ in range(20):
+            start = max(0, end - 86400 * 1000)
             params = {"step": 86400, "limit": 1000, "start": start, "end": end}
-            async with self._session.get(url, params=params) as resp:
-                if resp.status != 200:
-                    return None
-                data = await resp.json()
+            try:
+                async with self._session.get(
+                    url, params=params, timeout=aiohttp.ClientTimeout(total=15)
+                ) as resp:
+                    if resp.status != 200:
+                        return None
+                    data = await resp.json()
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                return None
+
             ohlc = data.get("data", {}).get("ohlc", [])
             if not ohlc:
                 break
             batch_min = min(int(c["timestamp"]) for c in ohlc)
             if earliest is None or batch_min < earliest:
                 earliest = batch_min
-            if len(ohlc) < 1000:
+            if start == 0 or len(ohlc) < 1000:
                 break
             end = batch_min - 86400
 
