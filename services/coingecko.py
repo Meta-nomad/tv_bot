@@ -1,156 +1,119 @@
+"""
+CoinGecko API service.
+Resolves ticker -> coin_id and fetches exchange tickers.
+"""
+
 import asyncio
 import logging
-from dataclasses import dataclass
+from datetime import datetime
+from typing import Optional
 
 import aiohttp
 
-from config.settings import get_settings
-from services.cache import CacheService
+from config import COINGECKO_BASE_URL
 
 logger = logging.getLogger(__name__)
 
-COINGECKO_BASE = "https://api.coingecko.com/api/v3"
+HEADERS = {
+    "Accept": "application/json",
+    "User-Agent": "TradingViewHistoryBot/1.0",
+}
+
+# Rate limit: CoinGecko free tier ~30 req/min
+_REQUEST_DELAY = 1.2  # seconds between requests
 
 
-@dataclass
-class CoinInfo:
-    coin_id: str
-    symbol: str
-    name: str
-    genesis_date: str | None
-
-
-@dataclass
-class ExchangePair:
-    exchange: str
-    base: str
-    target: str
-    trade_url: str | None = None
-
-
-class CoinGeckoService:
-    def __init__(self, session: aiohttp.ClientSession, cache: CacheService) -> None:
-        self._session = session
-        self._cache = cache
-        self._api_key = get_settings().coingecko_api_key
-
-    def _headers(self) -> dict[str, str]:
-        headers = {"Accept": "application/json"}
-        if self._api_key:
-            headers["x-cg-demo-api-key"] = self._api_key
-        return headers
-
-    async def _get_json(self, url: str, params: dict | None = None) -> dict | list | None:
-        for attempt in range(2):
-            try:
-                async with self._session.get(
-                    url,
-                    params=params,
-                    headers=self._headers(),
-                    timeout=aiohttp.ClientTimeout(total=25),
-                ) as resp:
-                    if resp.status == 429:
-                        await asyncio.sleep(2 * (attempt + 1))
-                        continue
-                    if resp.status != 200:
-                        logger.warning("CoinGecko %s status=%s", url, resp.status)
+async def _get(session: aiohttp.ClientSession, url: str, params: dict = None) -> Optional[dict | list]:
+    try:
+        async with session.get(url, params=params, headers=HEADERS, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+            if resp.status == 429:
+                logger.warning("CoinGecko rate limit hit, sleeping 10s")
+                await asyncio.sleep(10)
+                async with session.get(url, params=params, headers=HEADERS, timeout=aiohttp.ClientTimeout(total=15)) as resp2:
+                    if resp2.status != 200:
                         return None
-                    return await resp.json()
-            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-                logger.warning("CoinGecko request failed %s: %s", url, exc)
-                if attempt == 0:
-                    await asyncio.sleep(1)
-                    continue
+                    return await resp2.json()
+            if resp.status != 200:
+                logger.warning("CoinGecko %s -> HTTP %s", url, resp.status)
                 return None
+            return await resp.json()
+    except Exception as e:
+        logger.error("CoinGecko request error: %s", e)
         return None
 
-    async def resolve_coin(self, ticker: str) -> CoinInfo | None:
-        ticker = ticker.strip().upper()
-        cache_key = f"cg_coin_{ticker}"
-        cached = self._cache.get(cache_key)
-        if cached:
-            return CoinInfo(**cached)
 
-        search = await self._get_json(f"{COINGECKO_BASE}/search", {"query": ticker})
-        if not search:
-            return None
+async def search_coin_id(session: aiohttp.ClientSession, ticker: str) -> Optional[str]:
+    """
+    Find CoinGecko coin_id by ticker symbol.
+    Returns the best match coin_id or None.
+    """
+    url = f"{COINGECKO_BASE_URL}/search"
+    data = await _get(session, url, {"query": ticker})
+    if not data or "coins" not in data:
+        return None
 
-        coins = search.get("coins", [])
-        if not coins:
-            return None
+    coins = data["coins"]
+    ticker_upper = ticker.upper()
 
-        exact = [c for c in coins if c.get("symbol", "").upper() == ticker]
-        chosen = exact[0] if exact else coins[0]
-        coin_id = chosen["id"]
+    # Exact symbol match
+    for coin in coins:
+        if coin.get("symbol", "").upper() == ticker_upper:
+            return coin["id"]
 
-        detail = await self._get_json(
-            f"{COINGECKO_BASE}/coins/{coin_id}",
-            {
-                "localization": "false",
-                "tickers": "false",
-                "market_data": "false",
-                "community_data": "false",
-                "developer_data": "false",
-            },
-        )
-        if not detail:
-            info = CoinInfo(
-                coin_id=coin_id,
-                symbol=chosen.get("symbol", ticker).upper(),
-                name=chosen.get("name", ticker),
-                genesis_date=None,
-            )
-        else:
-            info = CoinInfo(
-                coin_id=coin_id,
-                symbol=detail.get("symbol", ticker).upper(),
-                name=detail.get("name", ticker),
-                genesis_date=detail.get("genesis_date"),
-            )
+    return None
 
-        self._cache.set(cache_key, info.__dict__)
-        return info
 
-    async def get_exchange_pairs(self, coin_id: str, symbol: str) -> list[ExchangePair]:
-        cache_key = f"cg_tickers_{coin_id}"
-        cached = self._cache.get(cache_key)
-        if cached:
-            return [ExchangePair(**item) for item in cached]
+async def get_coin_details(session: aiohttp.ClientSession, coin_id: str) -> Optional[dict]:
+    """Get full coin details including genesis date."""
+    url = f"{COINGECKO_BASE_URL}/coins/{coin_id}"
+    params = {
+        "localization": "false",
+        "tickers": "false",
+        "market_data": "false",
+        "community_data": "false",
+        "developer_data": "false",
+    }
+    return await _get(session, url, params)
 
-        pairs: list[ExchangePair] = []
-        for page in range(1, 4):
-            data = await self._get_json(
-                f"{COINGECKO_BASE}/coins/{coin_id}/tickers",
-                {"page": page, "order": "volume_desc"},
-            )
-            if not data:
-                break
-            tickers = data.get("tickers", [])
-            if not tickers:
-                break
-            for t in tickers:
-                market = t.get("market", {}) or {}
-                exchange = market.get("name") or market.get("identifier") or ""
-                base = (t.get("base") or symbol).upper()
-                target = (t.get("target") or "").upper()
-                if not exchange or not target:
-                    continue
-                pairs.append(
-                    ExchangePair(
-                        exchange=exchange,
-                        base=base,
-                        target=target,
-                        trade_url=t.get("trade_url"),
-                    )
-                )
-            if len(tickers) < 100:
-                break
-            await asyncio.sleep(0.2)
 
-        unique: dict[tuple[str, str, str], ExchangePair] = {}
-        for p in pairs:
-            unique[(p.exchange.lower(), p.base, p.target)] = p
-        result = list(unique.values())
-        if result:
-            self._cache.set(cache_key, [p.__dict__ for p in result])
-        return result
+async def get_coin_tickers(session: aiohttp.ClientSession, coin_id: str) -> list[dict]:
+    """
+    Fetch all exchange tickers for a coin from CoinGecko (paginated).
+    Returns list of ticker dicts with exchange info.
+    """
+    all_tickers = []
+    page = 1
+    while True:
+        url = f"{COINGECKO_BASE_URL}/coins/{coin_id}/tickers"
+        params = {"page": page, "per_page": 100, "include_exchange_logo": "false", "depth": "false"}
+        data = await _get(session, url, params)
+        if not data or "tickers" not in data:
+            break
+        tickers = data["tickers"]
+        if not tickers:
+            break
+        all_tickers.extend(tickers)
+        # CoinGecko returns max 100 per page; if we got less, we're done
+        if len(tickers) < 100:
+            break
+        page += 1
+        await asyncio.sleep(_REQUEST_DELAY)
+
+    return all_tickers
+
+
+async def get_earliest_date_from_market_chart(
+    session: aiohttp.ClientSession, coin_id: str
+) -> Optional[str]:
+    """
+    Get earliest available price date from CoinGecko market chart (max history).
+    """
+    url = f"{COINGECKO_BASE_URL}/coins/{coin_id}/market_chart"
+    params = {"vs_currency": "usd", "days": "max", "interval": "daily"}
+    data = await _get(session, url, params)
+    if not data or "prices" not in data or not data["prices"]:
+        return None
+
+    earliest_ts = data["prices"][0][0]  # milliseconds
+    dt = datetime.utcfromtimestamp(earliest_ts / 1000)
+    return dt.strftime("%Y-%m-%d")

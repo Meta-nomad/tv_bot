@@ -1,171 +1,135 @@
-# Crypto TradingView History Bot
+# TradingView History Bot
 
-Telegram-бот на Python, который по тикеру криптовалюты находит биржу и торговую пару с **самой ранней доступной историей цены** для графика TradingView.
+Telegram-бот, который по тикеру криптовалюты определяет биржу с **самой длинной** доступной историей цены для TradingView.
 
-## Возможности
+---
 
-- Поиск монеты по тикеру через CoinGecko
-- Сбор бирж из CoinGecko, CryptoCompare и прямых биржевых API
-- Определение самой ранней даты дневной истории для пар USDT / USD / BTC
-- При равной дате начала — сравнение часовых графиков на разрывы (gap score)
-- Приоритет котировок:
-  - **Монета старше USDT (до 2014-10-06):** USD → BTC → USDT
-  - **Монета моложе USDT:** USDT → USD → BTC
-- Кэширование результатов на 24 часа
-- Формирование символов TradingView (`KRAKEN:ZECUSD`, `BINANCE:DOGEUSDT`, …)
+## Как работает
 
-## Структура проекта
+1. Пользователь отправляет тикер (напр. `ZEC`)
+2. Бот находит монету через **CoinGecko API**
+3. Получает список всех бирж, на которых торгуется монета
+4. Для каждой биржи запрашивает исторические данные через **CryptoCompare API**
+5. Сортирует по дате начала истории
+6. Возвращает оптимальный TradingView символ и прямую ссылку
 
-```
-crypto-tradingview-bot/
-├── bot/
-│   ├── __init__.py
-│   └── main.py              # Telegram-бот (aiogram)
-├── config/
-│   ├── __init__.py
-│   └── settings.py          # Настройки и маппинг бирж
-├── services/
-│   ├── cache.py             # Файловый кэш 24ч
-│   ├── coingecko.py         # CoinGecko API
-│   ├── cryptocompare.py     # CryptoCompare (daily + hourly gaps)
-│   ├── exchange_apis.py     # Kraken, Bitfinex, Binance, …
-│   ├── history_finder.py    # Основная логика ранжирования
-│   └── types.py
-├── utils/
-│   ├── formatters.py        # Формат ответов бота
-│   └── symbol_builder.py    # TradingView символы и ссылки
-├── run.py                   # Точка входа
-├── requirements.txt
-├── .env.example
-└── README.md
-```
+Результаты кэшируются на **24 часа**.
+
+---
 
 ## Требования
 
 - Python 3.12+
-- Токен Telegram-бота ([@BotFather](https://t.me/BotFather))
+- Telegram Bot Token (получить у [@BotFather](https://t.me/BotFather))
+- CryptoCompare API Key (бесплатный на [cryptocompare.com](https://www.cryptocompare.com/cryptopian/api-keys)) — опционально, без него работает с более низкими лимитами
 
-## Установка
+---
+
+## Установка и запуск
+
+### 1. Клонировать / распаковать проект
 
 ```bash
-cd crypto-tradingview-bot
+cd tgbot
+```
 
-python -m venv .venv
+### 2. Создать виртуальное окружение
 
-# Windows
-.venv\Scripts\activate
+```bash
+python3 -m venv venv
+source venv/bin/activate  # Linux/macOS
+# или
+venv\Scripts\activate     # Windows
+```
 
-# Linux / macOS
-source .venv/bin/activate
+### 3. Установить зависимости
 
+```bash
 pip install -r requirements.txt
 ```
 
-## Настройка
-
-Скопируйте пример конфигурации и укажите токен:
+### 4. Создать `.env` файл
 
 ```bash
-copy .env.example .env
+cp .env.example .env
 ```
 
-Отредактируйте `.env`:
+Открыть `.env` и заполнить:
 
 ```env
-BOT_TOKEN=123456789:ABCdefGHIjklMNOpqrsTUVwxyz
-CRYPTOCOMPARE_API_KEY=
-COINGECKO_API_KEY=
-CACHE_TTL_HOURS=24
+TELEGRAM_BOT_TOKEN=123456789:AABBCCDDEEFFaabbccddeeff...
+CRYPTOCOMPARE_API_KEY=your_key_here   # можно оставить пустым
 ```
 
-- `BOT_TOKEN` — **обязателен**
-- `CRYPTOCOMPARE_API_KEY` и `COINGECKO_API_KEY` — опциональны, но повышают лимиты API
-
-## Запуск
+### 5. Запустить бота
 
 ```bash
-python run.py
+python main.py
 ```
 
-или
+---
 
-```bash
-python -m bot.main
-```
-
-## Использование
-
-1. Откройте бота в Telegram
-2. Отправьте `/start` — получите инструкцию
-3. Отправьте тикер, например: `BTC`, `ZEC`, `SOL`
-
-### Пример ответа
+## Структура проекта
 
 ```
-Монета: ZEC
+tgbot/
+├── main.py                  # Точка входа
+├── requirements.txt
+├── .env.example
+├── config/
+│   ├── __init__.py
+│   └── settings.py          # Настройки из .env
+├── bot/
+│   ├── __init__.py
+│   └── handlers.py          # Telegram handlers (aiogram)
+├── services/
+│   ├── __init__.py
+│   ├── analyzer.py          # Основная логика анализа
+│   ├── coingecko.py         # CoinGecko API
+│   └── cryptocompare.py     # CryptoCompare API
+└── utils/
+    ├── __init__.py
+    ├── cache.py             # In-memory кэш (24h TTL)
+    └── helpers.py           # Форматирование символов и URL
+```
 
-Лучший график:
+---
+
+## Пример ответа
+
+```
+📊 Монета: ZEC
+
+✅ Рекомендуемый символ TradingView:
 KRAKEN:ZECUSD
 
-Биржа:
-Kraken
+🏦 Биржа: KRAKEN
 
-История с:
-2016-10-29
+📅 Дата начала истории: 2016-10-29
 
-Ссылка TradingView:
+🔗 Ссылка:
 https://www.tradingview.com/chart/?symbol=KRAKEN%3AZECUSD
 
-Альтернативы:
-BITFINEX:ZECUSD
-COINBASE:ZECUSD
+📋 Альтернативы:
+• BITFINEX:ZECUSD
+• COINBASE:ZECUSD
 ```
 
-## Алгоритм
+---
 
-1. Резолв тикера через CoinGecko
-2. Сбор списка бирж (CoinGecko tickers + известные исторические площадки)
-3. Для каждой биржи — поиск самой ранней даты через:
-   - CryptoCompare `histoday`
-   - Прямые API бирж (Kraken, Bitfinex, Bitstamp, Binance, …)
-4. Выбор котировки по правилам USDT/USD/BTC
-5. Ранжирование: **дата начала → gap score (часовой график) → приоритет котировки**
-6. Кэш на 24 часа
+## Команды бота
 
-## Ошибки
+| Команда | Описание |
+|---------|----------|
+| `/start` | Инструкция по использованию |
+| `/help` | То же самое |
+| `BTC` | Любой тикер — анализ истории |
 
-| Ситуация | Сообщение |
-|----------|-----------|
-| Тикер не найден | `Монета не найдена. Проверьте тикер.` |
-| Нет истории | `Недостаточно данных для определения самой длинной истории.` |
+---
 
-## Деплой на Railway
+## Примечания
 
-Бот работает через **long polling** — отдельный HTTP-порт не нужен. Это фоновый worker-процесс.
-
-### Шаги
-
-1. Загрузите репозиторий на GitHub (или подключите локальную папку через Railway CLI).
-2. В [Railway](https://railway.app) создайте **New Project → Deploy from GitHub repo**.
-3. Откройте сервис → **Variables** и добавьте:
-
-| Переменная | Обязательно | Описание |
-|------------|-------------|----------|
-| `BOT_TOKEN` | Да | Токен от [@BotFather](https://t.me/BotFather) |
-| `CRYPTOCOMPARE_API_KEY` | Нет | Ключ CryptoCompare (выше лимиты) |
-| `COINGECKO_API_KEY` | Нет | Ключ CoinGecko Demo |
-| `CACHE_TTL_HOURS` | Нет | По умолчанию `24` |
-
-4. Убедитесь, что **Start Command** = `python run.py` (уже задано в `railway.toml`).
-5. Дождитесь успешного деплоя — в логах должно появиться `Bot started`.
-
-### Важно
-
-- Файл `.env` на Railway **не нужен** — переменные читаются из окружения автоматически.
-- Кэш (`.cache/`) хранится на диске контейнера и сбрасывается при redeploy — это нормально.
-- Не включайте **Serverless / Scale to Zero** для этого сервиса, иначе polling может прерываться.
-- Если Railway просит порт — оставьте сервис как **Worker** без публичного домена (бот не открывает HTTP).
-
-## Лицензия
-
-MIT
+- CoinGecko бесплатный tier: ~30 запросов/мин. При высокой нагрузке добавьте задержки или используйте Pro API.
+- CryptoCompare без ключа: 100,000 вызовов/месяц. С ключом — больше.
+- Первый запрос по новому тикеру может занять 10–30 секунд (опрос нескольких API).
+- Повторные запросы того же тикера отвечают мгновенно (из кэша).

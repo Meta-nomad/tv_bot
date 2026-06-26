@@ -1,3 +1,23 @@
-from config.settings import get_settings, settings
+from .settings import (
+    TELEGRAM_BOT_TOKEN,
+    CRYPTOCOMPARE_API_KEY,
+    CACHE_TTL_SECONDS,
+    COINGECKO_BASE_URL,
+    CRYPTOCOMPARE_BASE_URL,
+    EXCHANGE_TV_MAP,
+    USDT_LAUNCH_DATE,
+    QUOTE_PRIORITY_OLD_COIN,
+    QUOTE_PRIORITY_NEW_COIN,
+)
 
-__all__ = ["get_settings", "settings"]
+__all__ = [
+    "TELEGRAM_BOT_TOKEN",
+    "CRYPTOCOMPARE_API_KEY",
+    "CACHE_TTL_SECONDS",
+    "COINGECKO_BASE_URL",
+    "CRYPTOCOMPARE_BASE_URL",
+    "EXCHANGE_TV_MAP",
+    "USDT_LAUNCH_DATE",
+    "QUOTE_PRIORITY_OLD_COIN",
+    "QUOTE_PRIORITY_NEW_COIN",
+]

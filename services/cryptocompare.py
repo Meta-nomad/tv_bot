@@ -1,163 +1,161 @@
-import asyncio
+"""
+CryptoCompare API service.
+Used to determine the earliest available OHLCV data per exchange
+and to score hourly chart continuity (gap ratio).
+"""
+
 import logging
-from datetime import date, datetime, timezone
+import math
+from datetime import datetime, timezone, timedelta
+from typing import Optional
 
 import aiohttp
 
-from config.settings import get_settings
-from services.cache import CacheService
+from config import CRYPTOCOMPARE_BASE_URL, CRYPTOCOMPARE_API_KEY
 
 logger = logging.getLogger(__name__)
 
-CRYPTOCOMPARE_BASE = "https://min-api.cryptocompare.com/data"
+# How many recent hourly candles to fetch for gap analysis.
+# 2000 hours ≈ 83 days — enough to get a solid continuity score.
+HOURLY_SAMPLE_SIZE = 2000
 
 
-class CryptoCompareService:
-    def __init__(self, session: aiohttp.ClientSession, cache: CacheService) -> None:
-        self._session = session
-        self._cache = cache
-        self._api_key = get_settings().cryptocompare_api_key
+def _headers() -> dict:
+    h = {"Accept": "application/json", "User-Agent": "TradingViewHistoryBot/1.0"}
+    if CRYPTOCOMPARE_API_KEY:
+        h["authorization"] = f"Apikey {CRYPTOCOMPARE_API_KEY}"
+    return h
 
-    def _headers(self) -> dict[str, str]:
-        headers = {"Accept": "application/json"}
-        if self._api_key:
-            headers["Authorization"] = f"Apikey {self._api_key}"
-        return headers
 
-    async def _get_json(self, path: str, params: dict) -> dict | None:
-        url = f"{CRYPTOCOMPARE_BASE}/{path}"
-        for attempt in range(2):
-            try:
-                async with self._session.get(
-                    url, params=params, headers=self._headers(), timeout=aiohttp.ClientTimeout(total=25)
-                ) as resp:
-                    if resp.status == 429:
-                        await asyncio.sleep(1.5 * (attempt + 1))
-                        continue
-                    if resp.status != 200:
-                        logger.debug("CryptoCompare %s status=%s params=%s", path, resp.status, params)
-                        return None
-                    return await resp.json()
-            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-                logger.debug("CryptoCompare request failed: %s", exc)
-                if attempt == 0:
-                    await asyncio.sleep(0.5)
-                    continue
+async def _get(session: aiohttp.ClientSession, url: str, params: dict = None) -> Optional[dict]:
+    try:
+        async with session.get(
+            url, params=params, headers=_headers(), timeout=aiohttp.ClientTimeout(total=20)
+        ) as resp:
+            if resp.status != 200:
+                logger.warning("CryptoCompare %s -> HTTP %s", url, resp.status)
                 return None
+            data = await resp.json()
+            if data.get("Response") == "Error":
+                logger.debug("CryptoCompare error: %s", data.get("Message"))
+                return None
+            return data
+    except Exception as e:
+        logger.error("CryptoCompare request error: %s", e)
         return None
 
-    async def find_earliest_daily_date(
-        self,
-        fsym: str,
-        tsym: str,
-        exchange: str | None = None,
-    ) -> date | None:
-        cache_key = f"cc_daily_{fsym}_{tsym}_{exchange or 'agg'}"
-        cached = self._cache.get(cache_key)
-        if cached is not None:
-            return date.fromisoformat(cached) if cached else None
 
-        to_ts = int(datetime.now(timezone.utc).timestamp())
-        earliest_ts: int | None = None
-        empty_streak = 0
+async def get_all_history_alldata(
+    session: aiohttp.ClientSession, base: str, quote: str, exchange: str
+) -> Optional[datetime]:
+    """
+    Fetch full daily history with allData=true, return earliest valid date.
+    A bar is considered valid if it has non-zero volume.
+    """
+    url = f"{CRYPTOCOMPARE_BASE_URL}/v2/histoday"
+    params = {
+        "fsym": base.upper(),
+        "tsym": quote.upper(),
+        "e": exchange,
+        "limit": 2000,
+        "allData": "true",
+    }
+    data = await _get(session, url, params)
+    if not data or "Data" not in data or "Data" not in data["Data"]:
+        return None
 
-        for _ in range(12):
-            params: dict = {
-                "fsym": fsym.upper(),
-                "tsym": tsym.upper(),
-                "limit": 2000,
-                "toTs": to_ts,
-            }
-            if exchange:
-                params["e"] = exchange
+    bars = data["Data"]["Data"]
+    if not bars:
+        return None
 
-            data = await self._get_json("v2/histoday", params)
-            if not data or data.get("Response") == "Error":
-                break
+    for bar in bars:
+        if (bar.get("volumefrom", 0) > 0 or bar.get("volumeto", 0) > 0) and bar.get("time", 0) > 0:
+            return datetime.fromtimestamp(bar["time"], tz=timezone.utc)
 
-            buckets = (data.get("Data") or {}).get("Data") or []
-            valid = [b for b in buckets if b.get("time") and (b.get("open") or b.get("close"))]
-            if not valid:
-                empty_streak += 1
-                if empty_streak >= 2:
-                    break
-                to_ts -= 2000 * 86400
-                continue
+    return None
 
-            empty_streak = 0
-            batch_earliest = min(b["time"] for b in valid)
-            if earliest_ts is None or batch_earliest < earliest_ts:
-                earliest_ts = batch_earliest
 
-            if len(valid) < 2000:
-                break
+def _count_hourly_gaps(bars: list[dict]) -> tuple[int, int]:
+    """
+    Given a list of hourly bars (each with a 'time' unix timestamp),
+    count how many expected 1-hour slots are missing.
 
-            to_ts = batch_earliest - 86400
-            await asyncio.sleep(0.05)
+    Returns (gap_count, expected_total).
 
-        result = datetime.fromtimestamp(earliest_ts, tz=timezone.utc).date() if earliest_ts else None
-        if result:
-            self._cache.set(cache_key, result.isoformat())
-        return result
+    A 'gap' is any slot between consecutive bars where the timestamp
+    jump is more than 1 hour (3600 seconds). We also count zero-volume
+    bars as soft gaps (weighted 0.5) to penalise dead periods.
+    """
+    if len(bars) < 2:
+        return 0, 1
 
-    async def count_hourly_gaps(
-        self,
-        fsym: str,
-        tsym: str,
-        exchange: str | None = None,
-        sample_days: int = 30,
-    ) -> float:
-        """Return gap score: lower is better (fewer/larger missing hourly candles)."""
-        cache_key = f"cc_gaps_{fsym}_{tsym}_{exchange or 'agg'}_{sample_days}"
-        cached = self._cache.get(cache_key)
-        if cached is not None:
-            return float(cached)
+    # Filter to bars with actual timestamps
+    times = sorted(b["time"] for b in bars if b.get("time", 0) > 0)
+    if len(times) < 2:
+        return 0, 1
 
-        to_ts = int(datetime.now(timezone.utc).timestamp())
-        candles: list[dict] = []
-        needed = min(sample_days * 24, 720)
-        fetched = 0
+    first_ts = times[0]
+    last_ts = times[-1]
+    expected_slots = max(1, (last_ts - first_ts) // 3600)
 
-        while fetched < needed:
-            limit = min(2000, needed - fetched)
-            params: dict = {
-                "fsym": fsym.upper(),
-                "tsym": tsym.upper(),
-                "limit": limit,
-                "toTs": to_ts,
-            }
-            if exchange:
-                params["e"] = exchange
+    # Count hard gaps: consecutive timestamps differ by > 1 hour
+    hard_gaps = 0
+    for i in range(1, len(times)):
+        diff_hours = (times[i] - times[i - 1]) / 3600
+        if diff_hours > 1.5:  # allow small rounding
+            # Each missing hour counts as one gap slot
+            hard_gaps += int(diff_hours) - 1
 
-            data = await self._get_json("v2/histohour", params)
-            if not data or data.get("Response") == "Error":
-                break
+    # Count zero-volume bars as soft gaps (each counts as 0.5 of a gap)
+    zero_vol_count = sum(
+        1 for b in bars
+        if b.get("volumefrom", 0) == 0 and b.get("volumeto", 0) == 0
+    )
+    soft_gap_contribution = zero_vol_count * 0.5
 
-            buckets = (data.get("Data") or {}).get("Data") or []
-            valid = [b for b in buckets if b.get("time")]
-            if not valid:
-                break
+    total_gaps = hard_gaps + soft_gap_contribution
+    return total_gaps, expected_slots
 
-            candles = valid + candles
-            fetched += len(valid)
-            if len(valid) < limit:
-                break
-            to_ts = valid[0]["time"] - 3600
 
-        if len(candles) < 2:
-            score = 9999.0
-            self._cache.set(cache_key, score)
-            return score
+async def get_hourly_gap_score(
+    session: aiohttp.ClientSession, base: str, quote: str, exchange: str
+) -> float:
+    """
+    Fetch the most recent HOURLY_SAMPLE_SIZE hourly candles for a pair on an exchange
+    and return a gap_ratio in [0.0, 1.0]:
 
-        candles.sort(key=lambda x: x["time"])
-        gap_count = 0
-        gap_hours = 0
-        for i in range(1, len(candles)):
-            delta_h = (candles[i]["time"] - candles[i - 1]["time"]) / 3600
-            if delta_h > 1.5:
-                gap_count += 1
-                gap_hours += int(delta_h - 1)
+        gap_ratio = gaps / expected_slots
 
-        score = gap_count * 10 + gap_hours
-        self._cache.set(cache_key, score)
-        return score
+    0.0 = perfect, no gaps at all.
+    1.0 = completely discontinuous data.
+
+    Returns 1.0 (worst possible) if data cannot be fetched, so
+    exchanges with missing hourly data are naturally deprioritised.
+    """
+    url = f"{CRYPTOCOMPARE_BASE_URL}/v2/histohour"
+    params = {
+        "fsym": base.upper(),
+        "tsym": quote.upper(),
+        "e": exchange,
+        "limit": HOURLY_SAMPLE_SIZE,
+    }
+    data = await _get(session, url, params)
+    if not data or "Data" not in data or "Data" not in data["Data"]:
+        logger.debug("No hourly data for %s/%s on %s", base, quote, exchange)
+        return 1.0
+
+    bars = data["Data"]["Data"]
+    if not bars:
+        return 1.0
+
+    gaps, expected = _count_hourly_gaps(bars)
+    if expected == 0:
+        return 1.0
+
+    ratio = gaps / expected
+    ratio = min(ratio, 1.0)  # clamp to [0, 1]
+    logger.debug(
+        "Hourly gap score for %s/%s on %s: %.4f (gaps=%s, expected=%d)",
+        base, quote, exchange, ratio, gaps, expected,
+    )
+    return ratio
